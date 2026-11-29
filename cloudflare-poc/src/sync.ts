@@ -96,9 +96,30 @@ export async function syncCalendar(db:D1Database,pepper:Uint8Array,uidSecret:Uin
   const byId=new Map((events.results as StoredEvent[]).map(e=>[e.id,e])),byNatural=new Map([...byId.values()].map(e=>[e.natural_key,e])),byAlias=new Map((aliases.results as {source_key:string;event_id:string}[]).map(x=>[x.source_key,x.event_id]));
   const counts:Counts={received:n.received,normalized:n.lessons.length,duplicatesRemoved:n.duplicates,inserted:0,updated:0,removed:0,restored:0,unchanged:0};
   const original=new Map(byId);
+  // A full snapshot can prove that an otherwise identical lesson has changed
+  // its upstream identifiers. Reserve explicit matches before attempting this
+  // fallback; never consume an ambiguous or concurrently present lesson.
+  const signature=(l:Lesson|StoredEvent)=>JSON.stringify([l.local_date,l.period_key,l.starts_at_utc,l.ends_at_utc,l.title,l.teacher,l.room,l.description,l.event_type]);
+  const explicit=(l:Lesson)=>original.get(byAlias.get(l.source_key)||"")||byNatural.get(l.natural_key);
+  const reserved=new Map<string,number>(),incoming=new Map<string,number>(),activeSlots=new Map<string,StoredEvent[]>();
+  for(const l of n.lessons){
+    const k=signature(l);incoming.set(k,(incoming.get(k)||0)+1);
+    const e=explicit(l);if(e)reserved.set(e.id,(reserved.get(e.id)||0)+1);
+  }
+  for(const e of original.values())if(e.active&&e.status==="confirmed"){
+    const k=signature(e),group=activeSlots.get(k)||[];group.push(e);activeSlots.set(k,group);
+  }
   const stamp=nowIso(),seen=new Set<string>(),writes:StoredEvent[]=[],aliasWrites:{source_key:string;event_id:string}[]=[];
   for(const l of n.lessons){
     let event=byId.get(byAlias.get(l.source_key)||"")||byNatural.get(l.natural_key);
+    const k=signature(l),candidates=activeSlots.get(k)||[];
+    if(incoming.get(k)===1&&candidates.length===1&&n.ranges.some(r=>r.complete&&inside(l.local_date,r))){
+      const candidate=candidates[0];
+      // An inactive explicit match may be an older copy retired when the active
+      // copy was created. Prefer the current UID only for that exact lineage.
+      const historicalCopy=event&&!event.active&&event.status==="cancelled"&&event.deleted_at===candidate.created_at&&event.created_at<candidate.created_at&&signature(event)===k;
+      if((!event||historicalCopy)&&!reserved.has(candidate.id)&&!seen.has(candidate.id))event=byId.get(candidate.id);
+    }
     if(!event){const id=crypto.randomUUID();event={id,owner_user_id:d.owner_user_id,calendar_id:cid,natural_key:l.natural_key,ical_uid:await stableUid(uidSecret,cid,id),local_date:l.local_date,period_key:l.period_key,course_code:l.course_code,title:l.title,starts_at_utc:l.starts_at_utc,ends_at_utc:l.ends_at_utc,timezone:d.timezone,teacher:l.teacher,room:l.room,description:l.description,event_type:l.event_type,content_hash:l.content_hash,sequence:0,status:"confirmed",active:1,created_at:stamp,updated_at:stamp,deleted_at:null};byId.set(id,event);byNatural.set(l.natural_key,event);counts.inserted++;writes.push(event);
     }else{
       if(seen.has(event.id))return fail("DUPLICATE_LESSON_CONFLICT","Multiple lessons resolve to the same event.",409);
